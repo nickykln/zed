@@ -6,20 +6,20 @@ use agent_settings::AgentSettings;
 use anyhow::{Result, anyhow};
 use collections::{HashMap, HashSet};
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Entity, Global, SharedString, Subscription,
-    Task, TaskExt as _, WeakEntity, Window, WindowHandle,
+    AnyWindowHandle, App, AsyncApp, Entity, Global, SharedString, Task, TaskExt as _, WeakEntity,
+    Window,
 };
 use project::AgentId;
 use settings::{NotifyWhenAgentWaiting, Settings as _};
 use task::{HideStrategy, RevealStrategy, RevealTarget, Shell, SpawnInTerminal, TaskId};
 use terminal_view::terminal_panel::{self, TerminalPanel};
-use ui::{AgentThreadStatus, IconName};
+use ui::AgentThreadStatus;
 use util::ResultExt as _;
 use workspace::notifications::NotificationId;
 use workspace::{MultiWorkspace, OpenMode, Pane, PathList, Toast, Workspace};
 
+use crate::system_notifications::{self, NotificationTag};
 use crate::thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore, WorktreePaths};
-use crate::ui::{AgentNotification, AgentNotificationEvent};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const ENTER_DELAY: Duration = Duration::from_millis(500);
@@ -287,15 +287,10 @@ pub struct CliSessions {
     running_terminal_panels: HashMap<acp_v2::SessionId, WeakEntity<TerminalPanel>>,
     /// Last branch seen in the git worktrees sessions run in.
     worktree_branches: HashMap<PathBuf, String>,
-    /// Pop-ups telling that a session waits for the user.
-    notifications: HashMap<acp_v2::SessionId, SessionNotification>,
+    /// System notifications telling that a session waits for the user.
+    notifications: HashMap<acp_v2::SessionId, NotificationTag>,
     /// Sessions still running after being asked to quit, until they do.
     blocked_exits: HashSet<acp_v2::SessionId>,
-}
-
-struct SessionNotification {
-    windows: Vec<WindowHandle<AgentNotification>>,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl Global for CliSessions {}
@@ -1750,7 +1745,7 @@ fn workspace_of_terminal_panel(
 }
 
 /// Tells the user that a session waits for them, the way the agent panel does
-/// for its threads: with a sound and a pop-up, unless they are looking at the
+/// for its threads: with a sound and a system notification, unless they are looking at the
 /// session's terminal.
 fn notify_status_change(
     session_id: &acp_v2::SessionId,
@@ -1762,7 +1757,7 @@ fn notify_status_change(
     cx: &mut App,
 ) {
     dismiss_session_notification(session_id, cx);
-    let Some((caption, icon)) = status_change_notification(previous_status, status) else {
+    let Some(caption) = status_change_notification(previous_status, status) else {
         return;
     };
     let Some(terminal_panel) = terminal_panel.upgrade() else {
@@ -1799,62 +1794,33 @@ fn notify_status_change(
             if visible {
                 return;
             }
-            let screens = match AgentSettings::get_global(cx).notify_when_agent_waiting {
-                NotifyWhenAgentWaiting::PrimaryScreen => cx.primary_display().into_iter().collect(),
-                NotifyWhenAgentWaiting::AllScreens => cx.displays(),
-                NotifyWhenAgentWaiting::Never => Vec::new(),
-            };
-            if screens.is_empty() {
+            if AgentSettings::get_global(cx).notify_when_agent_waiting
+                == NotifyWhenAgentWaiting::Never
+            {
                 return;
             }
             window.request_attention();
 
-            let mut windows = Vec::new();
-            let mut subscriptions = Vec::new();
-            for screen in screens {
-                let Some(pop_up_window) = cx
-                    .open_window(AgentNotification::window_options(screen, cx), |_, cx| {
-                        cx.new(|_| {
-                            AgentNotification::new(
-                                title.clone(),
-                                Some(caption.into()),
-                                icon,
-                                project_name.clone(),
-                            )
-                        })
-                    })
-                    .log_err()
-                else {
-                    continue;
-                };
-                let Some(pop_up) = pop_up_window.entity(cx).log_err() else {
-                    continue;
-                };
-                subscriptions.push(cx.subscribe(&pop_up, {
-                    let session_id = session_id.clone();
-                    let terminal_labels = terminal_labels.to_vec();
-                    let terminal_panel = terminal_panel.downgrade();
-                    move |_, event: &AgentNotificationEvent, cx| {
-                        if let AgentNotificationEvent::Accepted = event {
-                            show_session_terminal(
-                                &terminal_labels,
-                                &terminal_panel,
-                                window_handle,
-                                cx,
-                            );
-                        }
-                        dismiss_session_notification(&session_id, cx);
-                    }
-                }));
-                windows.push(pop_up_window);
-            }
-            cx.default_global::<CliSessions>().notifications.insert(
-                session_id.clone(),
-                SessionNotification {
-                    windows,
-                    _subscriptions: subscriptions,
-                },
-            );
+            let tag = NotificationTag::new(format!("cli-session-{}", session_id.0));
+            let body = match project_name {
+                Some(project_name) => format!("{caption} · {project_name}").into(),
+                None => SharedString::from(caption),
+            };
+            system_notifications::show(cx, tag.clone(), title, body, {
+                let session_id = session_id.clone();
+                let terminal_labels = terminal_labels.to_vec();
+                let terminal_panel = terminal_panel.downgrade();
+                move |cx| {
+                    cx.default_global::<CliSessions>()
+                        .notifications
+                        .remove(&session_id);
+                    cx.activate(true);
+                    show_session_terminal(&terminal_labels, &terminal_panel, window_handle, cx);
+                }
+            });
+            cx.default_global::<CliSessions>()
+                .notifications
+                .insert(session_id.clone(), tag);
         })
         .log_err();
 }
@@ -1864,12 +1830,12 @@ fn notify_status_change(
 fn status_change_notification(
     previous_status: Option<AgentThreadStatus>,
     status: AgentThreadStatus,
-) -> Option<(&'static str, IconName)> {
+) -> Option<&'static str> {
     match status {
         AgentThreadStatus::Completed if previous_status == Some(AgentThreadStatus::Running) => {
-            Some(("Finished", IconName::ZedAssistant))
+            Some("Finished")
         }
-        AgentThreadStatus::WaitingForConfirmation => Some(("Waiting for input", IconName::Info)),
+        AgentThreadStatus::WaitingForConfirmation => Some("Waiting for input"),
         _ => None,
     }
 }
@@ -1906,18 +1872,14 @@ fn show_session_terminal(
 }
 
 fn dismiss_session_notification(session_id: &acp_v2::SessionId, cx: &mut App) {
-    let Some(notification) = cx
+    let Some(tag) = cx
         .default_global::<CliSessions>()
         .notifications
         .remove(session_id)
     else {
         return;
     };
-    for window in notification.windows {
-        window
-            .update(cx, |_, window, _| window.remove_window())
-            .log_err();
-    }
+    system_notifications::dismiss(cx, &tag);
 }
 
 fn spawn_in_terminal_panel(
@@ -1980,7 +1942,7 @@ fn spawn_in_terminal_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{AppContext as _, TestAppContext};
 
     #[gpui::test]
     async fn test_exit_session_quits_the_session_and_closes_its_tab(cx: &mut TestAppContext) {
@@ -2150,9 +2112,7 @@ mod tests {
 
     #[test]
     fn test_status_change_notification() {
-        let caption = |previous_status, status| {
-            status_change_notification(previous_status, status).map(|(caption, _)| caption)
-        };
+        let caption = |previous_status, status| status_change_notification(previous_status, status);
         assert_eq!(
             caption(
                 Some(AgentThreadStatus::Running),
